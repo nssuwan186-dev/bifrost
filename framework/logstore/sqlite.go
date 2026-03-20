@@ -37,10 +37,21 @@ func newSqliteLogStore(ctx context.Context, config *SQLiteConfig, logger schemas
 	}
 	logger.Debug("db opened for logstore")
 
-	s := &RDBLogStore{db: db, logger: logger}
+	mc := NewMetricsCache(defaultRetention)
+	s := &RDBLogStore{db: db, logger: logger, metricsCache: mc}
 	// Run migrations
 	if err := triggerMigrations(ctx, db); err != nil {
 		return nil, err
 	}
+
+	// Backfill metrics cache from DB in background
+	go func() {
+		if err := mc.Backfill(db, defaultRetention); err != nil {
+			logger.Warn(fmt.Sprintf("logstore: metrics cache backfill failed: %s", err))
+		} else {
+			logger.Info(fmt.Sprintf("logstore: metrics cache backfill completed (%d buckets)", mc.BucketCount()))
+		}
+	}()
+
 	return s, nil
 }

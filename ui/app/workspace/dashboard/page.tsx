@@ -276,16 +276,13 @@ export default function DashboardPage() {
 	const providerTokenProviders = useMemo(() => sanitizeSeriesLabels(providerTokenData?.providers), [providerTokenData?.providers]);
 	const providerLatencyProviders = useMemo(() => sanitizeSeriesLabels(providerLatencyData?.providers), [providerLatencyData?.providers]);
 
-	// Fetch all Overview data
+	// Fetch Overview tab data (5 calls)
 	const fetchOverviewData = useCallback(async () => {
 		setLoadingHistogram(true);
 		setLoadingTokens(true);
 		setLoadingCost(true);
 		setLoadingModels(true);
 		setLoadingLatency(true);
-		setLoadingProviderCost(true);
-		setLoadingProviderTokens(true);
-		setLoadingProviderLatency(true);
 
 		const fetchFilters = { filters };
 
@@ -295,18 +292,12 @@ export default function DashboardPage() {
 			costResult,
 			modelResult,
 			latencyResult,
-			providerCostResult,
-			providerTokenResult,
-			providerLatencyResult,
 		] = await Promise.all([
 			triggerHistogram(fetchFilters, false),
 			triggerTokens(fetchFilters, false),
 			triggerCost(fetchFilters, false),
 			triggerModels(fetchFilters, false),
 			triggerLatency(fetchFilters, false),
-			triggerProviderCost(fetchFilters, false),
-			triggerProviderTokens(fetchFilters, false),
-			triggerProviderLatency(fetchFilters, false),
 		]);
 
 		setHistogramData(histogramResult.data ?? null);
@@ -319,6 +310,33 @@ export default function DashboardPage() {
 		setLoadingModels(false);
 		setLatencyData(latencyResult.data ?? null);
 		setLoadingLatency(false);
+	}, [
+		filters,
+		triggerHistogram,
+		triggerTokens,
+		triggerCost,
+		triggerModels,
+		triggerLatency,
+	]);
+
+	// Fetch Provider Usage tab data (3 calls)
+	const fetchProviderData = useCallback(async () => {
+		setLoadingProviderCost(true);
+		setLoadingProviderTokens(true);
+		setLoadingProviderLatency(true);
+
+		const fetchFilters = { filters };
+
+		const [
+			providerCostResult,
+			providerTokenResult,
+			providerLatencyResult,
+		] = await Promise.all([
+			triggerProviderCost(fetchFilters, false),
+			triggerProviderTokens(fetchFilters, false),
+			triggerProviderLatency(fetchFilters, false),
+		]);
+
 		setProviderCostData(providerCostResult.data ?? null);
 		setLoadingProviderCost(false);
 		setProviderTokenData(providerTokenResult.data ?? null);
@@ -327,11 +345,6 @@ export default function DashboardPage() {
 		setLoadingProviderLatency(false);
 	}, [
 		filters,
-		triggerHistogram,
-		triggerTokens,
-		triggerCost,
-		triggerModels,
-		triggerLatency,
 		triggerProviderCost,
 		triggerProviderTokens,
 		triggerProviderLatency,
@@ -371,6 +384,37 @@ export default function DashboardPage() {
 		setRankingsData(result.data ?? null);
 		setLoadingRankings(false);
 	}, [filters, triggerRankings]);
+
+	// Track whether Provider data has been fetched for the current filter set
+	const providerDataFetchedRef = useRef(false);
+	const providerDataLoadingRef = useRef(false);
+	const providerFetchGenRef = useRef(0);
+
+	// Reset provider loaded-flag when filters change
+	useEffect(() => {
+		providerDataFetchedRef.current = false;
+		providerDataLoadingRef.current = false;
+		providerFetchGenRef.current += 1;
+	}, [filters]);
+
+	const ensureProviderDataLoaded = useCallback(async () => {
+		if (providerDataFetchedRef.current || providerDataLoadingRef.current) {
+			return;
+		}
+
+		const gen = providerFetchGenRef.current;
+		providerDataLoadingRef.current = true;
+		try {
+			await fetchProviderData();
+			if (gen === providerFetchGenRef.current) {
+				providerDataFetchedRef.current = true;
+			}
+		} finally {
+			if (gen === providerFetchGenRef.current) {
+				providerDataLoadingRef.current = false;
+			}
+		}
+	}, [fetchProviderData]);
 
 	// Track whether MCP data has been fetched for the current filter set
 	const mcpDataFetchedRef = useRef(false);
@@ -427,41 +471,53 @@ export default function DashboardPage() {
 		}
 	}, [fetchRankingsData]);
 
-	// Fetch overview data on mount and when filters change
+	// Fetch data for the current tab when filters change
 	useEffect(() => {
-		fetchOverviewData();
+		const tab = urlState.tab || "overview";
+		if (tab === "overview") {
+			fetchOverviewData();
+		} else if (tab === "providers") {
+			fetchProviderData();
+		} else if (tab === "rankings") {
+			void ensureRankingsDataLoaded();
+		} else if (tab === "mcp") {
+			void ensureMcpDataLoaded();
+		}
+
+		// Reset lazy-load flags so other tabs re-fetch with new filters
+		providerDataFetchedRef.current = false;
+		providerDataLoadingRef.current = false;
+		providerFetchGenRef.current += 1;
 		rankingsDataFetchedRef.current = false;
 		rankingsDataLoadingRef.current = false;
 		rankingsFetchGenRef.current += 1;
-	}, [fetchOverviewData]);
 
-	// Warm MCP and Rankings data in the background so switching tabs feels instant
+		// Mark the current tab as already fetched
+		if (tab === "providers") providerDataFetchedRef.current = true;
+		if (tab === "rankings") rankingsDataFetchedRef.current = true;
+		if (tab === "mcp") mcpDataFetchedRef.current = true;
+	}, [fetchOverviewData, fetchProviderData, ensureRankingsDataLoaded, ensureMcpDataLoaded, urlState.tab]);
+
+	// Warm other tabs in the background so switching feels instant
 	useEffect(() => {
-		if (urlState.tab === "mcp" || urlState.tab === "rankings") {
-			return;
-		}
-
+		const tab = urlState.tab || "overview";
 		const timeoutId = window.setTimeout(() => {
-			void ensureMcpDataLoaded();
-			void ensureRankingsDataLoaded();
+			if (tab !== "overview") void fetchOverviewData();
+			if (tab !== "providers") void ensureProviderDataLoaded();
+			if (tab !== "mcp") void ensureMcpDataLoaded();
+			if (tab !== "rankings") void ensureRankingsDataLoaded();
 		}, 150);
 
 		return () => window.clearTimeout(timeoutId);
-	}, [urlState.tab, ensureMcpDataLoaded, ensureRankingsDataLoaded]);
+	}, [urlState.tab, fetchOverviewData, ensureProviderDataLoaded, ensureMcpDataLoaded, ensureRankingsDataLoaded]);
 
-	// Fetch MCP data immediately when tab switches to MCP
+	// Fetch tab data immediately when tab switches
 	useEffect(() => {
-		if (urlState.tab === "mcp") {
-			void ensureMcpDataLoaded();
-		}
-	}, [urlState.tab, ensureMcpDataLoaded]);
-
-	// Fetch Rankings data immediately when tab switches to Rankings
-	useEffect(() => {
-		if (urlState.tab === "rankings") {
-			void ensureRankingsDataLoaded();
-		}
-	}, [urlState.tab, ensureRankingsDataLoaded]);
+		const tab = urlState.tab || "overview";
+		if (tab === "providers") void ensureProviderDataLoaded();
+		if (tab === "mcp") void ensureMcpDataLoaded();
+		if (tab === "rankings") void ensureRankingsDataLoaded();
+	}, [urlState.tab, ensureProviderDataLoaded, ensureMcpDataLoaded, ensureRankingsDataLoaded]);
 
 	// Handle time period change
 	const handlePeriodChange = useCallback(

@@ -74,7 +74,17 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 		maxOpenConns = 50
 	}
 	sqlDB.SetMaxOpenConns(maxOpenConns)	
-	d := &RDBLogStore{db: db, logger: logger}
+	mc := NewMetricsCache(defaultRetention)
+	d := &RDBLogStore{db: db, logger: logger, metricsCache: mc}
+
+	// Backfill metrics cache from DB in background
+	go func() {
+		if err := mc.Backfill(db, defaultRetention); err != nil {
+			logger.Warn(fmt.Sprintf("logstore: metrics cache backfill failed: %s (dashboard queries will fall back to database)", err))
+		} else {
+			logger.Info(fmt.Sprintf("logstore: metrics cache backfill completed (%d buckets)", mc.BucketCount()))
+		}
+	}()
 
 	// Check version of postgres, if is lower than 16, throw fatal error
 	var pgVersionNum int
@@ -107,25 +117,21 @@ func newPostgresLogStore(ctx context.Context, config *PostgresConfig, logger sch
 		logger.Info("logstore: metadata GIN index is ready")
 	}()
 
-	// Ensure performance GIN indexes (trigram for content search, array for
-	// routing engines) exist and are valid. Same non-blocking pattern as above.
-	go func() {
-		if err := ensurePerformanceIndexes(context.Background(), db); err != nil {
-			logger.Warn(fmt.Sprintf("logstore: performance index build failed: %s (queries will still work without the indexes)", err))
-			return
-		}
-		logger.Info("logstore: performance indexes are ready")
-	}()
-
-	// Run the expensive dashboard enhancements (backfill cached_read_tokens,
-	// rebuild covering index, create MCP covering index) in a background
-	// goroutine so pod startup is not blocked on large tables.
+	// Run dashboard enhancements first (backfill + covering index rebuild),
+	// then performance indexes second, in a single goroutine to avoid
+	// deadlocks from concurrent DDL on the same table.
 	go func() {
 		if err := ensureDashboardEnhancements(context.Background(), db); err != nil {
 			logger.Warn(fmt.Sprintf("logstore: dashboard enhancements failed: %s (dashboard will still work with partial data)", err))
-			return
+		} else {
+			logger.Info("logstore: dashboard enhancements completed")
 		}
-		logger.Info("logstore: dashboard enhancements completed")
+
+		if err := ensurePerformanceIndexes(context.Background(), db); err != nil {
+			logger.Warn(fmt.Sprintf("logstore: performance index build failed: %s (queries will still work without the indexes)", err))
+		} else {
+			logger.Info("logstore: performance indexes are ready")
+		}
 	}()
 
 	return d, nil

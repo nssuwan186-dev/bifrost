@@ -1979,13 +1979,15 @@ func ensureDashboardEnhancements(ctx context.Context, db *gorm.DB) error {
 	defer lock.release(context.Background())
 
 	// Backfill cached_read_tokens from token_usage JSON.
-	// The extra `AND cached_read_tokens = 0` makes re-runs cheap: rows already
-	// backfilled are skipped so repeated invocations touch zero rows.
+	// Only update rows where the extracted value is actually > 0 so rows
+	// without the field are not needlessly rewritten on every restart
+	// (PostgreSQL creates dead tuples even when the value doesn't change).
 	backfillSQL := `UPDATE logs SET
-		cached_read_tokens = COALESCE((token_usage::jsonb->'prompt_tokens_details'->>'cached_read_tokens')::int, 0)
+		cached_read_tokens = (token_usage::jsonb->'prompt_tokens_details'->>'cached_read_tokens')::int
 		WHERE cached_read_tokens = 0
 		AND token_usage IS NOT NULL AND token_usage != '' AND token_usage != 'null'
-		AND token_usage ~ '^\s*\{.*\}\s*$'`
+		AND token_usage ~ '^\s*\{.*\}\s*$'
+		AND (token_usage::jsonb->'prompt_tokens_details'->>'cached_read_tokens')::int > 0`
 	if err := db.WithContext(ctx).Exec(backfillSQL).Error; err != nil {
 		return fmt.Errorf("failed to backfill cached_read_tokens: %w", err)
 	}
